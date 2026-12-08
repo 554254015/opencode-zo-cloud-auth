@@ -1,0 +1,357 @@
+// Zo agent chat for magpie: continuous conversations on a Zo agent session.
+// This is the protocol the Zo web app itself uses (captured from cloud.zo.computer):
+//   send   : POST {api}/invoke  action zo.agent.send  -> { message_id, session_id }   (session_id in the input continues a session)
+//   stream : GET  {api}/agent-sessions/{session_id}/stream?cursor=<seq>  (text/event-stream)
+//            reconnect with ?last_event_id=<id of the last event seen>
+//   events : turn_state | turn_started | turn_renewed | output | row | turn
+// The Zo agent runs its own tools on the Zo side. Here its text is forwarded as the reply and its tool
+// activity is shown as reasoning, so the client sees a normal streaming chat.
+import { createHash, randomUUID } from 'node:crypto'
+import { ZoError, credsOf, getToken, apiBase, errorResponse, stripProvider } from './lib.mjs'
+
+const MAX_SYSTEM = 30000
+const MAX_SESSIONS = 300
+const TURN_DEADLINE_MS = 15 * 60_000
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+// signature of a conversation prefix -> { sessionId, agentId, lastEventId, lastTurnId }
+const sessions = new Map()
+// workspace -> default agent id
+const agents = new Map()
+export const _state = { sessions, agents }
+
+const sleep = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason ?? new Error('aborted'))
+    const t = setTimeout(resolve, ms)
+    signal?.addEventListener('abort', () => (clearTimeout(t), reject(signal.reason ?? new Error('aborted'))), { once: true })
+  })
+
+async function readError(res) {
+  const j = await res.json().catch(() => null)
+  const e = j?.error ?? {}
+  const extra = e.details && Object.keys(e.details).length ? ' ' + JSON.stringify(e.details).slice(0, 600) : ''
+  return new ZoError((e.message || `Zo Cloud answered ${res.status}`) + extra, {
+    status: res.status,
+    code: e.code || 'provider_failure',
+    outcome: e.details?.outcome,
+    details: e.details,
+    retryAfter: Number(res.headers?.get?.('retry-after')) || undefined,
+    signIn: res.status === 401 ? 'expired' : undefined,
+  })
+}
+
+// Runs `make(token)`; on 401 renews the token once.
+async function authed(auth, make) {
+  const c = credsOf(auth)
+  let res = await make(await getToken(c))
+  if (res.status === 401) res = await make(await getToken(c, { force: true }))
+  if (!res.ok) throw await readError(res)
+  return res
+}
+
+async function call(auth, action, input, { query, signal } = {}) {
+  const c = credsOf(auth)
+  const res = await authed(auth, (token) =>
+    fetch(`${apiBase()}/invoke`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'zo-workspace-id': c.workspaceId, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ action, input, options: { version: 1, ...(query ? { query } : {}) } }),
+      signal,
+    }),
+  )
+  return (await res.json()).result
+}
+
+async function resolveAgent(auth, signal) {
+  const c = credsOf(auth)
+  const fixed = process.env.ZO_CLOUD_AGENT_ID || auth?.metadata?.agent_id
+  if (fixed) return fixed
+  if (agents.has(c.workspaceId)) return agents.get(c.workspaceId)
+  const r = await call(auth, 'zo.agent.list', { workspace_id: c.workspaceId }, { query: { limit: 50 }, signal })
+  const id = r?.agents?.[0]?.id
+  if (!id) throw new ZoError('No Zo agent found in this workspace. Create one in Zo, or set ZO_CLOUD_AGENT_ID.', { status: 404, code: 'resource_not_found' })
+  agents.set(c.workspaceId, id)
+  return id
+}
+
+// ---------------------------------------------------------------- conversation planning
+
+function textOf(content) {
+  if (content == null) return ''
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((p) => {
+        if (typeof p === 'string') return p
+        if (['text', 'input_text', 'output_text'].includes(p?.type)) return p.text ?? ''
+        if (['image_url', 'input_image'].includes(p?.type)) return '[image omitted]'
+        return ''
+      })
+      .filter(Boolean)
+      .join('\n')
+  }
+  return String(content)
+}
+
+const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim()
+export const sigOf = (turns) =>
+  createHash('sha1')
+    .update(turns.map((t) => t.role + ':' + norm(t.text)).join('\u0001'))
+    .digest('hex')
+
+export function planTurns(messages) {
+  const system = []
+  const turns = []
+  for (const m of messages ?? []) {
+    const t = textOf(m.content)
+    if (m.role === 'system' || m.role === 'developer') {
+      if (t) system.push(t)
+    } else if (m.role === 'user') {
+      if (t) turns.push({ role: 'user', text: t })
+    } else if (m.role === 'assistant') {
+      if (t) turns.push({ role: 'assistant', text: t })
+    } else if (m.role === 'tool') {
+      if (t) turns.push({ role: 'user', text: '[tool result]\n' + t })
+    }
+  }
+  if (!turns.length || turns[turns.length - 1].role !== 'user') turns.push({ role: 'user', text: 'Continue.' })
+  return { system: system.join('\n\n'), turns }
+}
+
+// First message of a brand new Zo session: carry the client's instructions and any earlier history.
+function compose(system, prior, last) {
+  const parts = []
+  if (system) parts.push('Instructions from the client application (follow them as far as they apply):\n' + system.slice(0, MAX_SYSTEM))
+  if (prior.length) parts.push('Conversation so far:\n' + prior.map((t) => `[${t.role}]\n${t.text}`).join('\n\n'))
+  parts.push(parts.length ? 'Current message:\n' + last.text : last.text)
+  return parts.join('\n\n')
+}
+
+// ---------------------------------------------------------------- streaming
+
+async function* parseSse(body) {
+  const reader = body.getReader()
+  const dec = new TextDecoder()
+  let buf = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += dec.decode(value, { stream: true })
+      let m
+      while ((m = /\r?\n\r?\n/.exec(buf))) {
+        const block = buf.slice(0, m.index)
+        buf = buf.slice(m.index + m[0].length)
+        let id, event, data = []
+        for (const line of block.split(/\r?\n/)) {
+          if (!line || line.startsWith(':')) continue
+          const i = line.indexOf(':')
+          const k = i < 0 ? line : line.slice(0, i)
+          const v = i < 0 ? '' : line.slice(i + 1).replace(/^ /, '')
+          if (k === 'id') id = v
+          else if (k === 'event') event = v
+          else if (k === 'data') data.push(v)
+        }
+        if (!event && !data.length) continue
+        let parsed
+        try { parsed = JSON.parse(data.join('\n')) } catch { parsed = null }
+        yield { id, event, data: parsed }
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => {})
+  }
+}
+
+async function* events(auth, sessionId, start, signal) {
+  const c = credsOf(auth)
+  let lastId = start.lastEventId
+  let failures = 0
+  const deadline = Date.now() + TURN_DEADLINE_MS
+  while (Date.now() < deadline) {
+    const q = lastId ? 'last_event_id=' + encodeURIComponent(lastId) : start.cursor ? 'cursor=' + start.cursor : ''
+    const url = `${apiBase()}/agent-sessions/${encodeURIComponent(sessionId)}/stream${q ? '?' + q : ''}`
+    try {
+      const res = await authed(auth, (token) =>
+        fetch(url, { headers: { authorization: `Bearer ${token}`, 'zo-workspace-id': c.workspaceId, accept: 'text/event-stream' }, signal }),
+      )
+      for await (const ev of parseSse(res.body)) {
+        if (ev.id) lastId = ev.id
+        failures = 0
+        yield ev
+      }
+    } catch (e) {
+      if (signal?.aborted || e instanceof ZoError || ++failures > 5) throw e
+    }
+    await sleep(500, signal)
+  }
+  throw new ZoError('Zo agent turn did not finish within 15 minutes', { status: 504, code: 'execution_deadline_exceeded' })
+}
+
+async function appliedSeq(auth, agentId, sessionId, messageId, signal) {
+  for (let i = 0; i < 10; i++) {
+    const r = await call(auth, 'zo.agent.list_messages', { agent_id: agentId, session_id: sessionId }, { query: { limit: 100 }, signal }).catch(() => null)
+    const m = r?.messages?.find?.((x) => x.id === messageId)
+    const n = Number(m?.delivery?.applied_seq)
+    if (n > 0) return n
+    await sleep(300, signal)
+  }
+  return undefined
+}
+
+// Yields { kind: 'text' | 'reasoning', text } for one agent turn; keeps state.lastEventId / state.lastTurnId current.
+async function* deltas(auth, sessionId, start, prevTurn, signal, state) {
+  const streamed = new Set()
+  const tools = new Set()
+  let ourTurn = null
+  let curMsg = null
+  let wrote = false
+
+  function* fromUpdates(updates, fallbackMsg, onlyUnstreamed) {
+    for (const u of updates ?? []) {
+      const msgId = u?._meta?.zo?.messageId ?? fallbackMsg
+      if (u.sessionUpdate === 'agent_message_chunk') {
+        if (onlyUnstreamed && streamed.has(msgId)) continue
+        if (!onlyUnstreamed) streamed.add(msgId)
+        const t = u.content?.text
+        if (!t) continue
+        if (curMsg && curMsg !== msgId && wrote) yield { kind: 'text', text: '\n\n' }
+        curMsg = msgId
+        wrote = true
+        yield { kind: 'text', text: t }
+      } else if (u.sessionUpdate === 'agent_thought_chunk') {
+        if (u.content?.text) yield { kind: 'reasoning', text: u.content.text }
+      } else if (u.sessionUpdate === 'tool_call' && u.toolCallId && !tools.has(u.toolCallId)) {
+        tools.add(u.toolCallId)
+        yield { kind: 'reasoning', text: `\n[tool] ${u.title ?? u._meta?.zo?.toolName ?? 'tool'}\n` }
+      }
+    }
+  }
+
+  for await (const ev of events(auth, sessionId, start, signal)) {
+    if (ev.id) state.lastEventId = ev.id
+    const d = ev.data
+    if (ev.event === 'turn_started') {
+      if (d?.turnId && d.turnId !== prevTurn && !ourTurn) ourTurn = d.turnId
+    } else if (ev.event === 'output') {
+      yield* fromUpdates(d?.updates, d?.messageId, false)
+    } else if (ev.event === 'row' && d?.kind === 'response') {
+      yield* fromUpdates(d.updates, undefined, true)
+    } else if (ev.event === 'turn') {
+      if (d?.turnId && d.turnId === prevTurn) continue
+      if (ourTurn && d?.turnId && d.turnId !== ourTurn) continue
+      state.lastTurnId = d?.turnId ?? ourTurn
+      if (d?.outcome && d.outcome !== 'completed') {
+        throw new ZoError(`Zo agent turn ${d.outcome}${d.reason ? ': ' + d.reason : ''}`, { status: 502, code: 'provider_failure' })
+      }
+      return
+    }
+  }
+}
+
+// ---------------------------------------------------------------- OpenAI-shaped output
+
+const approxTokens = (s) => Math.ceil(String(s ?? '').length / 4)
+
+export async function handleChat(auth, input, init) {
+  try {
+    const url = String(input?.url ?? input)
+    if (!/\/chat\/completions(\?|$)/.test(url)) {
+      return new Response(JSON.stringify({ error: { message: `zo-cloud only serves /chat/completions, got ${url}`, type: 'not_found' } }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    let raw = init?.body
+    if (raw == null && typeof input?.text === 'function') raw = await input.text()
+    if (raw instanceof Uint8Array || raw instanceof ArrayBuffer) raw = new TextDecoder().decode(raw)
+    const body = JSON.parse(raw)
+    const signal = init?.signal
+
+    const agentId = await resolveAgent(auth, signal)
+    const { system, turns } = planTurns(body.messages)
+    const last = turns[turns.length - 1]
+    const prior = turns.slice(0, -1)
+    const known = prior.length ? sessions.get(sigOf(prior)) : undefined
+    const cont = known && known.agentId === agentId ? known : undefined
+
+    const model = stripProvider(body.model)
+    const msg = {
+      agent_id: agentId,
+      content: [{ type: 'text', text: cont ? last.text : compose(system, prior, last) }],
+      client_id: randomUUID(),
+      priority: 'steer',
+      model: model.startsWith('zo:') ? model : 'zo:' + model,
+      reasoning: EFFORTS.includes(body.reasoning_effort) ? body.reasoning_effort : null,
+    }
+    if (cont) msg.session_id = cont.sessionId
+
+    const sent = await call(auth, 'zo.agent.send', msg, { signal })
+    const sessionId = sent?.session_id ?? cont?.sessionId
+    if (!sessionId) throw new ZoError('Zo did not return a session id', { status: 502, code: 'provider_failure' })
+    const start = cont ? { lastEventId: cont.lastEventId } : { cursor: await appliedSeq(auth, agentId, sessionId, sent.message_id, signal) }
+    const state = { lastEventId: cont?.lastEventId, lastTurnId: cont?.lastTurnId }
+    const gen = deltas(auth, sessionId, start, cont?.lastTurnId, signal, state)
+
+    const remember = (full) => {
+      sessions.set(sigOf([...prior, last, { role: 'assistant', text: full }]), { sessionId, agentId, lastEventId: state.lastEventId, lastTurnId: state.lastTurnId })
+      while (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value)
+    }
+
+    const id = `chatcmpl-zo-${randomUUID()}`
+    const created = Math.floor(Date.now() / 1000)
+    const promptTokens = approxTokens(msg.content[0].text)
+    const usage = (full) => ({ prompt_tokens: promptTokens, completion_tokens: approxTokens(full), total_tokens: promptTokens + approxTokens(full) })
+    const chunk = (delta, finish, extra = {}) =>
+      `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`
+
+    if (body.stream) {
+      const enc = new TextEncoder()
+      const stream = new ReadableStream({
+        async start(controller) {
+          const send = (s) => { try { controller.enqueue(enc.encode(s)) } catch {} }
+          let full = ''
+          try {
+            send(chunk({ role: 'assistant', content: '' }, null))
+            for await (const dl of gen) {
+              if (dl.kind === 'text') { full += dl.text; send(chunk({ content: dl.text }, null)) }
+              else send(chunk({ reasoning_content: dl.text }, null))
+            }
+            remember(full)
+            send(chunk({}, 'stop'))
+            if (body.stream_options?.include_usage) send(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage: usage(full) })}\n\n`)
+          } catch (e) {
+            send(chunk({ content: `\n[Zo error: ${e?.message ?? e}]` }, null))
+            send(chunk({}, 'stop'))
+          }
+          send('data: [DONE]\n\n')
+          try { controller.close() } catch {}
+        },
+      })
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } })
+    }
+
+    let full = ''
+    let reasoning = ''
+    for await (const dl of gen) {
+      if (dl.kind === 'text') full += dl.text
+      else reasoning += dl.text
+    }
+    remember(full)
+    return new Response(
+      JSON.stringify({
+        id,
+        object: 'chat.completion',
+        created,
+        model,
+        choices: [{ index: 0, message: { role: 'assistant', content: full, ...(reasoning ? { reasoning_content: reasoning } : {}) }, finish_reason: 'stop' }],
+        usage: usage(full),
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  } catch (e) {
+    if (e instanceof SyntaxError) return errorResponse(new ZoError('Request body is not valid JSON', { status: 400, code: 'invalid_input' }))
+    return errorResponse(e)
+  }
+}
