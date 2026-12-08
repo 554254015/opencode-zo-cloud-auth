@@ -56,13 +56,33 @@ Optional: set `ZO_CLOUD_AGENT_ID` to chat with a specific agent. By default the 
 
 ## Install
 
+Install straight from GitHub. No npm account or publishing step is needed.
+
+**Magpie GUI:** Plugins → Installed → in the "Have one in mind?" box, enter:
+
+```text
+github:tainyiyun/opencode-zo-cloud-auth
 ```
-magpie plugin add opencode-zo-cloud-auth
+
+Then click Install.
+
+**Command line:**
+
+```sh
+magpie plugin add github:tainyiyun/opencode-zo-cloud-auth
 magpie plugin login zo-cloud
 magpie provider test zo-cloud
 ```
 
-From a folder: `magpie plugin add ./opencode-zo-cloud-auth`.
+**Let your AI do it.** Tell the assistant in Magpie:
+
+> Install github:tainyiyun/opencode-zo-cloud-auth, then sign me in to Zo.
+
+The browser sign-in opens the official Zo page; you approve there and the plugin finishes by itself.
+
+**From a local folder:** `magpie plugin add ./opencode-zo-cloud-auth`.
+
+Provider id after install: `zo-cloud`. Models are used as `zo-cloud/<model>`.
 
 ## Develop
 
