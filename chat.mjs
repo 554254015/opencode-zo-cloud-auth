@@ -287,7 +287,10 @@ export async function handleChat(auth, input, init) {
     }
     if (cont) msg.session_id = cont.sessionId
 
-    const sent = await call(auth, 'zo.agent.send', msg, { signal })
+    const sent = await call(auth, 'zo.agent.send', msg, { signal }).catch((e) => {
+      if (!msg.reasoning || msg.reasoning === 'high' || !/unsupported_reasoning/.test(e?.message)) throw e
+      return call(auth, 'zo.agent.send', { ...msg, reasoning: 'high' }, { signal })
+    })
     const sessionId = sent?.session_id ?? cont?.sessionId
     if (!sessionId) throw new ZoError('Zo did not return a session id', { status: 502, code: 'provider_failure' })
     const start = cont ? { lastEventId: cont.lastEventId } : { cursor: await appliedSeq(auth, agentId, sessionId, sent.message_id, signal) }
