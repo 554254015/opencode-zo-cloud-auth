@@ -29,7 +29,9 @@ const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 const sessions = new Map()
 // workspace -> default agent id
 const agents = new Map()
-export const _state = { sessions, agents }
+// history signatures that were already refused once for being too long (the retry of the same history is let through, trimmed)
+const overflowed = new Set()
+export const _state = { sessions, agents, overflowed }
 
 const sleep = (ms, signal) =>
   new Promise((resolve, reject) => {
@@ -141,13 +143,59 @@ export function planTurns(messages) {
 }
 
 // First message of a brand new Zo session: carry the client's instructions, the tool offer and any earlier history.
+// Zo rejects a message whose text is longer than 100000 characters (max_length on /content/0/text).
+const HARD_MAX = 99000
+const MAX_TEXT = 90000
+const MAX_ITEM = 6000
+
+// Keeps the start and the end of an over-long text and drops the middle.
+export function clip(s, max) {
+  s = String(s ?? '')
+  if (s.length <= max) return s
+  const head = Math.floor(max * 0.4)
+  const tail = Math.max(0, max - head - 60)
+  return s.slice(0, head) + `\n...[${s.length - head - tail} characters omitted]...\n` + (tail ? s.slice(-tail) : '')
+}
+
 function compose(system, prior, last, preamble) {
   const parts = []
-  if (system) parts.push('Instructions from the client application (follow them as far as they apply):\n' + system.slice(0, MAX_SYSTEM))
+  if (system) parts.push('Instructions from the client application (follow them as far as they apply):\n' + clip(system, MAX_SYSTEM))
   if (preamble) parts.push(preamble)
-  if (prior.length) parts.push('Conversation so far:\n' + prior.map((t) => `[${t.role}]\n${t.text}`).join('\n\n'))
-  parts.push(parts.length ? 'Current message:\n' + last.text : last.text)
-  return parts.join('\n\n')
+  const lastText = clip(last.text, Math.floor(MAX_TEXT * 0.4))
+  const used = parts.join('\n\n').length + lastText.length + 200
+  let budget = MAX_TEXT - used
+  // Earlier history: newest first, as much as fits; the oldest turns are dropped.
+  const kept = []
+  for (let i = prior.length - 1; i >= 0 && budget > 300; i--) {
+    const item = `[${prior[i].role}]\n${clip(prior[i].text, Math.min(MAX_ITEM, budget))}`
+    if (item.length + 2 > budget) break
+    kept.unshift(item)
+    budget -= item.length + 2
+  }
+  const dropped = prior.length - kept.length
+  if (kept.length) {
+    parts.push('Conversation so far' + (dropped ? ` (${dropped} older turns omitted)` : '') + ':\n' + kept.join('\n\n'))
+  }
+  parts.push(parts.length ? 'Current message:\n' + lastText : lastText)
+  return { text: clip(parts.join('\n\n'), HARD_MAX), dropped }
+}
+
+// A brand new Zo session can only take about HARD_MAX characters. When the history does not fit, the first attempt is
+// refused with context_length_exceeded so the client (opencode) compacts the conversation into a summary instead of
+// silently losing the oldest turns. The retry of the same history, or the compaction request that carries it, is let
+// through with the oldest turns trimmed.
+function composeOrOverflow(system, prior, last, offer) {
+  const { text, dropped } = compose(system, prior, last, offer)
+  if (!dropped) return text
+  const key = sigOf(prior)
+  if (overflowed.has(key)) return text
+  overflowed.add(key)
+  overflowed.add(sigOf([...prior, last]))
+  while (overflowed.size > MAX_SESSIONS) overflowed.delete(overflowed.values().next().value)
+  throw new ZoError(
+    'Input exceeds the context window of this model (context_length_exceeded): ' + dropped + ' earlier turns of the conversation do not fit in one Zo message (' + HARD_MAX + ' characters). Compact the conversation to continue.',
+    { status: 400, code: 'context_length_exceeded' },
+  )
 }
 
 // ---------------------------------------------------------------- streaming
@@ -274,7 +322,16 @@ async function* deltas(auth, sessionId, start, prevTurn, signal, state) {
 
 // ---------------------------------------------------------------- OpenAI-shaped output
 
-const approxTokens = (s) => Math.ceil(String(s ?? '').length / 4)
+// Rough token estimate: about one token per CJK character, one per four of anything else.
+export const approxTokens = (s) => {
+  const t = String(s ?? '')
+  let cjk = 0
+  for (const ch of t) {
+    const c = ch.codePointAt(0)
+    if (c >= 0x2e80 && c <= 0xffef) cjk++
+  }
+  return cjk + Math.ceil((t.length - cjk) / 4)
+}
 
 export async function handleChat(auth, input, init) {
   try {
@@ -301,7 +358,9 @@ export async function handleChat(auth, input, init) {
     const tools = normalizeTools(body.tools, body.tool_choice)
     const reanchor = !cont || (cont.count ?? 0) % REANCHOR_EVERY === 0
     const offer = tools.length ? (reanchor ? buildPreamble(tools, body.tool_choice) : reminder(tools, body.tool_choice)) : ''
-    const text = cont ? [last.text, offer].filter(Boolean).join('\n\n') : compose(system, prior, last, offer)
+    const text = cont
+      ? clip([clip(last.text, Math.max(1000, MAX_TEXT - offer.length - 200)), offer].filter(Boolean).join('\n\n'), HARD_MAX)
+      : composeOrOverflow(system, prior, last, offer)
 
     const model = stripProvider(body.model)
     const msg = {
