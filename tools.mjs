@@ -202,6 +202,27 @@ export function restoreName(name, names) {
 // Streaming parser. push(text) returns the text that is safe to show; blocks that are tool calls are held back and
 // turned into calls[]. A block that is not a valid call to a known tool is passed through as ordinary text.
 // Everything after the first call block is dropped (the model would be inventing the tool's output).
+// A call block starts with a ```json fence, a <tool_call> tag, or a bare {"status":"need_tool",...} object at a line
+// start. Its end is found by brace matching (strings respected), not by the first closing fence line, so raw line
+// breaks or ``` lines inside a string value do not cut the call short.
+const BARE_OPEN = '{"status":"need_tool"'
+
+// End index (exclusive) of the JSON object that starts at s[from] ('{'), or -1 while it is still incomplete.
+function scanJson(s, from) {
+  let depth = 0
+  let inStr = false
+  for (let i = from; i < s.length; i++) {
+    const c = s[i]
+    if (inStr) {
+      if (c === BS) i++
+      else if (c === '"') inStr = false
+    } else if (c === '"') inStr = true
+    else if (c === '{') depth++
+    else if (c === '}' && --depth === 0) return i + 1
+  }
+  return -1
+}
+
 export function createToolParser(toolNames) {
   const names = new Set(toolNames)
   const calls = []
@@ -212,15 +233,20 @@ export function createToolParser(toolNames) {
   let lineStart = true
   let stopped = false
 
+  // Earliest block start in buf: a ```json fence, a <tool_call> tag, or a bare need_tool object at a line start.
   const nextTrigger = () => {
     let best = null
-    const re = /(^|\n)```json[ \t]*\r?\n/g
-    let m
-    while ((m = re.exec(buf))) {
-      if (m[1] === '' && !lineStart) continue
-      best = { idx: m.index + m[1].length, len: m[0].length - m[1].length, kind: 'fence' }
-      break
+    const first = (re, make) => {
+      let m
+      while ((m = re.exec(buf))) {
+        if (m[1] === '' && !lineStart) continue
+        const c = make(m)
+        if (!best || c.idx < best.idx) best = c
+        return
+      }
     }
+    first(/(^|\n)```json[ \t]*\r?\n/g, (m) => ({ idx: m.index + m[1].length, len: m[0].length - m[1].length, kind: 'fence' }))
+    first(/(^|\n)([ \t]*)\{\s*"status"\s*:\s*"need_tool"/g, (m) => ({ idx: m.index + m[1].length + m[2].length, len: 0, kind: 'bare' }))
     const t = buf.indexOf(TAG_OPEN)
     if (t >= 0 && (!best || t < best.idx)) best = { idx: t, len: TAG_OPEN.length, kind: 'tag' }
     return best
@@ -239,6 +265,8 @@ export function createToolParser(toolNames) {
     if (ls >= 0) {
       const tail = buf.slice(ls)
       if (tail && (FENCE_OPEN.startsWith(tail) || /^```json[ \t]*\r?$/.test(tail))) h = Math.max(h, tail.length)
+      const t = tail.replace(/\s+/g, '')
+      if (tail && (t === '' || (t.length < BARE_OPEN.length && BARE_OPEN.startsWith(t)))) h = Math.max(h, tail.length)
     }
     return h
   }
@@ -278,6 +306,32 @@ export function createToolParser(toolNames) {
         kind = t.kind
         continue
       }
+      // Block body that is a JSON object: find its end by brace matching.
+      const lead = buf.length - buf.trimStart().length
+      if (buf[lead] === '{') {
+        const end = scanJson(buf, lead)
+        if (end < 0) {
+          if (!final) return out
+          const body = buf // never completed: use it if it is complete JSON, otherwise show it
+          buf = ''
+          mode = 'text'
+          if (accept(body)) stopped = true
+          else out += open + body
+          return out
+        }
+        const body = buf.slice(0, end)
+        buf = buf.slice(end)
+        mode = 'text'
+        if (accept(body)) {
+          stopped = true
+          continue
+        }
+        out += open + body
+        lineStart = false
+        continue
+      }
+      if (lead === buf.length && !final) return out // only whitespace so far
+      // Other bodies (a JSON array, or garbage): fall back to the closing marker.
       let cut = -1
       let after = 0
       if (kind === 'tag') {
@@ -292,7 +346,7 @@ export function createToolParser(toolNames) {
       }
       if (cut < 0) {
         if (!final) return out
-        const body = buf // never closed: use it if it is complete JSON, otherwise show it
+        const body = buf
         buf = ''
         mode = 'text'
         if (accept(body)) stopped = true
