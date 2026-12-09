@@ -161,7 +161,7 @@ export function modelEntry(m) {
     tool_call: false, // zo.model.generate_text is stateless text; tools need a Zo Agent
     temperature: true,
     modalities: { input: images ? ["text", "image"] : ["text"], output: ["text"] },
-    limit: { context: m.context_window_tokens || 128000, output: m.max_output_tokens || 32000 },
+    limit: { context: m.context_window_tokens || 1000000, output: m.max_output_tokens || 32000 },
     ...(m.status === "deprecated" ? { status: "deprecated" } : {}),
   }
 }
