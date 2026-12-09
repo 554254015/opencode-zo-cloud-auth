@@ -55,10 +55,34 @@ async function readError(res) {
 }
 
 // Runs `make(token)`; on 401 renews the token once.
+// A browser sign-in token lives about 5 minutes but one Zo turn can run for 15, so the saved sign-in is re-read from
+// magpie (which renews it) shortly before it lapses and again whenever Zo answers 401. Works on a private copy of the auth.
+function withRenew(auth, getAuth) {
+  const copy = { ...auth }
+  Object.defineProperty(copy, 'renew', { value: getAuth, enumerable: false, writable: true })
+  return copy
+}
+
+async function renewAuth(auth) {
+  if (auth?.type !== 'oauth' || typeof auth.renew !== 'function') return false
+  const fresh = await auth.renew()
+  if (!fresh?.access) return false
+  const changed = fresh.access !== auth.access
+  auth.access = fresh.access
+  if (fresh.refresh) auth.refresh = fresh.refresh
+  if (fresh.expires) auth.expires = fresh.expires
+  if (fresh.workspace_id) auth.workspace_id = fresh.workspace_id
+  return changed
+}
+
 async function authed(auth, make) {
-  const c = credsOf(auth)
-  let res = await make(await getToken(c))
-  if (res.status === 401) res = await make(await getToken(c, { force: true }))
+  if (auth?.type === 'oauth' && auth.expires && auth.expires - Date.now() < 30000) await renewAuth(auth).catch(() => false)
+  let res = await make(await getToken(credsOf(auth)))
+  if (res.status === 401) {
+    await renewAuth(auth).catch(() => false)
+    const c = credsOf(auth)
+    res = await make(await getToken(c, { force: true }))
+  }
   if (!res.ok) throw await readError(res)
   return res
 }
@@ -333,7 +357,8 @@ export const approxTokens = (s) => {
   return cjk + Math.ceil((t.length - cjk) / 4)
 }
 
-export async function handleChat(auth, input, init) {
+export async function handleChat(auth, input, init, getAuth) {
+  if (auth?.type === 'oauth' && typeof getAuth === 'function') auth = withRenew(auth, getAuth)
   try {
     const url = String(input?.url ?? input)
     if (!/\/chat\/completions(\?|$)/.test(url)) {

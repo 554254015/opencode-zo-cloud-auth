@@ -76,7 +76,7 @@ export const ZoCloudAuthPlugin = async () => ({
         apiKey: 'zo-cloud', // placeholder; the real credentials are attached inside fetch
         async fetch(input, init) {
           const auth = await getAuth() // already renewed by magpie for browser sign-ins
-          return handleChat(auth, input, init)
+          return handleChat(auth, input, init, getAuth)
         },
       }
     },
