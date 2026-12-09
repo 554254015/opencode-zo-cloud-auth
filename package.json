@@ -1,11 +1,28 @@
 {
   "name": "opencode-zo-cloud-auth",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "OpenCode / magpie provider plugin: chat with your Zo agent in continuous sessions (streaming, tool activity), signed in with your Zo account in the browser (device authorization) or a Zo service account",
   "type": "module",
   "main": "./index.mjs",
-  "files": ["index.mjs", "lib.mjs", "chat.mjs", "tools.mjs", "auth.mjs", "README.md", "icon.png"],
-  "keywords": ["opencode", "opencode-plugin", "magpie-plugin", "zo", "zo-computer", "zo-cloud", "auth", "provider"],
+  "files": [
+    "index.mjs",
+    "lib.mjs",
+    "chat.mjs",
+    "tools.mjs",
+    "auth.mjs",
+    "README.md",
+    "icon.png"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie-plugin",
+    "zo",
+    "zo-computer",
+    "zo-cloud",
+    "auth",
+    "provider"
+  ],
   "license": "MIT",
   "scripts": {
     "test": "node --test test/"
