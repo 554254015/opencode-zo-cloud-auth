@@ -8,6 +8,17 @@
 // activity is shown as reasoning, so the client sees a normal streaming chat.
 import { createHash, randomUUID } from 'node:crypto'
 import { ZoError, credsOf, getToken, apiBase, errorResponse, stripProvider } from './lib.mjs'
+import {
+  normalizeTools,
+  buildPreamble,
+  reminder,
+  renderCalls,
+  renderResult,
+  callsOfMessage,
+  createToolParser,
+  toolCallsOut,
+  REANCHOR_EVERY,
+} from './tools.mjs'
 
 const MAX_SYSTEM = 30000
 const MAX_SESSIONS = 300
@@ -100,29 +111,40 @@ export const sigOf = (turns) =>
     .update(turns.map((t) => t.role + ':' + norm(t.text)).join('\u0001'))
     .digest('hex')
 
+const assistantText = (text, calls) => [text, calls.length ? renderCalls(calls) : ''].filter(Boolean).join('\n\n')
+
 export function planTurns(messages) {
   const system = []
   const turns = []
+  const names = new Map()
+  const push = (role, text) => {
+    const prev = turns[turns.length - 1]
+    if (prev && prev.role === 'user' && role === 'user') prev.text += '\n\n' + text
+    else turns.push({ role, text })
+  }
   for (const m of messages ?? []) {
     const t = textOf(m.content)
     if (m.role === 'system' || m.role === 'developer') {
       if (t) system.push(t)
     } else if (m.role === 'user') {
-      if (t) turns.push({ role: 'user', text: t })
+      if (t) push('user', t)
     } else if (m.role === 'assistant') {
-      if (t) turns.push({ role: 'assistant', text: t })
+      for (const tc of m.tool_calls ?? []) if (tc?.id) names.set(tc.id, tc.function?.name)
+      const text = assistantText(t, callsOfMessage(m))
+      if (text) push('assistant', text)
     } else if (m.role === 'tool') {
-      if (t) turns.push({ role: 'user', text: '[tool result]\n' + t })
+      push('user', renderResult(m.name ?? names.get(m.tool_call_id), t))
     }
   }
   if (!turns.length || turns[turns.length - 1].role !== 'user') turns.push({ role: 'user', text: 'Continue.' })
   return { system: system.join('\n\n'), turns }
 }
 
-// First message of a brand new Zo session: carry the client's instructions and any earlier history.
-function compose(system, prior, last) {
+// First message of a brand new Zo session: carry the client's instructions, the tool offer and any earlier history.
+function compose(system, prior, last, preamble) {
   const parts = []
   if (system) parts.push('Instructions from the client application (follow them as far as they apply):\n' + system.slice(0, MAX_SYSTEM))
+  if (preamble) parts.push(preamble)
   if (prior.length) parts.push('Conversation so far:\n' + prior.map((t) => `[${t.role}]\n${t.text}`).join('\n\n'))
   parts.push(parts.length ? 'Current message:\n' + last.text : last.text)
   return parts.join('\n\n')
@@ -276,10 +298,15 @@ export async function handleChat(auth, input, init) {
     const known = prior.length ? sessions.get(sigOf(prior)) : undefined
     const cont = known && known.agentId === agentId ? known : undefined
 
+    const tools = normalizeTools(body.tools, body.tool_choice)
+    const reanchor = !cont || (cont.count ?? 0) % REANCHOR_EVERY === 0
+    const offer = tools.length ? (reanchor ? buildPreamble(tools, body.tool_choice) : reminder(tools, body.tool_choice)) : ''
+    const text = cont ? [last.text, offer].filter(Boolean).join('\n\n') : compose(system, prior, last, offer)
+
     const model = stripProvider(body.model)
     const msg = {
       agent_id: agentId,
-      content: [{ type: 'text', text: cont ? last.text : compose(system, prior, last) }],
+      content: [{ type: 'text', text }],
       client_id: randomUUID(),
       priority: 'steer',
       model: model.startsWith('zo:') ? model : 'zo:' + model,
@@ -297,8 +324,19 @@ export async function handleChat(auth, input, init) {
     const state = { lastEventId: cont?.lastEventId, lastTurnId: cont?.lastTurnId }
     const gen = deltas(auth, sessionId, start, cont?.lastTurnId, signal, state)
 
-    const remember = (full) => {
-      sessions.set(sigOf([...prior, last, { role: 'assistant', text: full }]), { sessionId, agentId, lastEventId: state.lastEventId, lastTurnId: state.lastTurnId })
+    // Tool calls the Zo agent writes as a need_tool block are cut out of the text and returned as OpenAI tool_calls.
+    const parser = tools.length ? createToolParser(tools.map((t) => t.name)) : null
+    const feed = (t) => (parser ? parser.push(t) : t)
+    const finish = () => (parser ? parser.end() : '')
+
+    const remember = (full, calls = []) => {
+      sessions.set(sigOf([...prior, last, { role: 'assistant', text: assistantText(full, calls) }]), {
+        sessionId,
+        agentId,
+        lastEventId: state.lastEventId,
+        lastTurnId: state.lastTurnId,
+        count: (cont?.count ?? 0) + 1,
+      })
       while (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value)
     }
 
@@ -317,12 +355,20 @@ export async function handleChat(auth, input, init) {
           let full = ''
           try {
             send(chunk({ role: 'assistant', content: '' }, null))
+            const show = (t) => {
+              if (t) { full += t; send(chunk({ content: t }, null)) }
+            }
             for await (const dl of gen) {
-              if (dl.kind === 'text') { full += dl.text; send(chunk({ content: dl.text }, null)) }
+              if (dl.kind === 'text') show(feed(dl.text))
               else send(chunk({ reasoning_content: dl.text }, null))
             }
-            remember(full)
-            send(chunk({}, 'stop'))
+            show(finish())
+            const calls = parser?.calls ?? []
+            remember(full, calls)
+            if (calls.length) {
+              send(chunk({ tool_calls: toolCallsOut(calls) }, null))
+              send(chunk({}, 'tool_calls'))
+            } else send(chunk({}, 'stop'))
             if (body.stream_options?.include_usage) send(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [], usage: usage(full) })}\n\n`)
           } catch (e) {
             send(chunk({ content: `\n[Zo error: ${e?.message ?? e}]` }, null))
@@ -338,17 +384,30 @@ export async function handleChat(auth, input, init) {
     let full = ''
     let reasoning = ''
     for await (const dl of gen) {
-      if (dl.kind === 'text') full += dl.text
+      if (dl.kind === 'text') full += feed(dl.text)
       else reasoning += dl.text
     }
-    remember(full)
+    full += finish()
+    const calls = parser?.calls ?? []
+    remember(full, calls)
     return new Response(
       JSON.stringify({
         id,
         object: 'chat.completion',
         created,
         model,
-        choices: [{ index: 0, message: { role: 'assistant', content: full, ...(reasoning ? { reasoning_content: reasoning } : {}) }, finish_reason: 'stop' }],
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: full || (calls.length ? null : ''),
+              ...(calls.length ? { tool_calls: toolCallsOut(calls) } : {}),
+              ...(reasoning ? { reasoning_content: reasoning } : {}),
+            },
+            finish_reason: calls.length ? 'tool_calls' : 'stop',
+          },
+        ],
         usage: usage(full),
       }),
       { status: 200, headers: { 'content-type': 'application/json' } },
