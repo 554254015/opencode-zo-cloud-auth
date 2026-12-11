@@ -247,6 +247,12 @@ export function convertMessages(messages) {
   return { instructions: instructions.join("\n\n"), messages: out }
 }
 
+// The catalog entry (context window, max output, reasoning levels) of one model, as zo.model.list gave it.
+export function catalogOf(auth, model) {
+  const c = credsOf(auth)
+  return catalogs.get(c.workspaceId)?.get(stripProvider(model))
+}
+
 export function stripProvider(model) {
   return String(model ?? "").replace(new RegExp(`^${PROVIDER_ID}/`), "")
 }
@@ -303,7 +309,7 @@ async function pollRun(auth, first, signal) {
 const needsBackground = (e) =>
   e?.code === "execution_deadline_exceeded" && /use_background|background/i.test(`${e.message} ${JSON.stringify(e.details ?? {})}`)
 
-async function generateOnce(auth, input, signal) {
+export async function generateOnce(auth, input, signal) {
   try {
     const r = await invoke(auth, "zo.model.generate_text", input, { signal })
     return r.status === "accepted" ? pollRun(auth, r, signal) : r

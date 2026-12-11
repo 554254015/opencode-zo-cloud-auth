@@ -2,7 +2,14 @@
 // Sign in: browser (OAuth device flow on the official Zo page) or a Zo service account (headless / CI).
 // Chat: continuous Zo agent sessions (chat.mjs). Models come from zo.model.list.
 import { PROVIDER_ID, DEFAULT_MODEL, credsOf, getToken, getSession, listModels, modelEntry, apiBase } from './lib.mjs'
-import { handleChat } from './chat.mjs'
+// direct.mjs: zo.model.generate_text, the model's real context window, the client's tools offered as text.
+// chat.mjs: a Zo agent session, which Zo caps at 99,000 characters on a new session's first message.
+// ZO_CLOUD_MODE=agent goes back to the agent-session path.
+import { handleChat as directChat } from './direct.mjs'
+import { handleChat as agentChat } from './chat.mjs'
+
+const handleChat = (auth, input, init, getAuth) =>
+  process.env.ZO_CLOUD_MODE === 'agent' ? agentChat(auth, input, init, getAuth) : directChat(auth, input, init)
 import { browserMethod, refreshOauth } from './auth.mjs'
 import { usage } from './usage.mjs'
 

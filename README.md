@@ -49,9 +49,9 @@ Optional: set `ZO_CLOUD_AGENT_ID` to chat with a specific agent. By default the 
 
 ## Limits you should know
 
-- **Your client's own tools are not available to the model.** The Zo agent uses Zo's tools (machines, browser, database, connections you set up in Zo), not the tools of the app calling this provider. Use it for chat, research and work you want Zo to do.
-- Token counts in `usage` are estimates; Zo does not report them on this path.
-- **Very long conversations.** A new Zo session takes at most about 99,000 characters in its first message. If a conversation this plugin has not seen before (for example after a restart) has more history than that, the first attempt is refused with `context_length_exceeded` so your client can compact the conversation; sending the same request again goes through with the oldest turns left out. Turns of a conversation Zo already holds are never resent.
+- **Your client's tools.** The Zo agent runs its own tools on the Zo side (machines, browser, database, connections you set up in Zo). The tools of the app calling this provider are offered to the model as text and read back into `tool_calls` by the plugin, on either path.
+- **Token counts.** `zo.model.generate_text` reports real usage; a Zo agent session only gives estimates.
+- **Very long conversations.** By default the plugin talks to the model directly (`zo.model.generate_text`), which takes the whole messages array and uses the model's real context window — 1M tokens for the Gemini 4 models — and is stateless, so every request carries the conversation again. Set `ZO_CLOUD_MODE=agent` to go back to a Zo agent session instead: that one keeps the history on Zo's side, but Zo caps a new session's first message at about 99,000 characters, so a long history is refused once with `context_length_exceeded` so your client can compact it.
 - The service account must be allowed to use agents in the workspace.
 - Unofficial. Not made or endorsed by Zo.
 

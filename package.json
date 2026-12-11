@@ -11,6 +11,7 @@
     "tools.mjs",
     "auth.mjs",
     "usage.mjs",
+    "direct.mjs",
     "README.md",
     "icon.png"
   ],
