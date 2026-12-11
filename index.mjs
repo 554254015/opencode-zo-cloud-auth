@@ -4,6 +4,7 @@
 import { PROVIDER_ID, DEFAULT_MODEL, credsOf, getToken, getSession, listModels, modelEntry, apiBase } from './lib.mjs'
 import { handleChat } from './chat.mjs'
 import { browserMethod, refreshOauth } from './auth.mjs'
+import { usage } from './usage.mjs'
 
 const DOCS = 'https://alpha-app.zo.computer/docs/guide/authentication'
 const signedIn = (a) => a?.type === 'api' || a?.type === 'oauth'
@@ -54,6 +55,7 @@ export const ZoCloudAuthPlugin = async () => ({
     // magpie calls refresh() shortly before an OAuth account's token expires and stores what it returns.
     refreshLead: 5 * 60 * 1000,
     refresh: refreshOauth,
+    usage,
     methods: [
       browserMethod(),
       {
